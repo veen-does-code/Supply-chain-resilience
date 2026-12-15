@@ -31,15 +31,19 @@ def score_route(
     """Score every chokepoint on a route and combine into a route-level result.
 
     Returns a dict with:
-      score          float | None -- observed route composite risk, or None
-                                      if no chokepoint has any usable data
+      score          float | None -- route risk = highest chokepoint composite
+                                      (weakest link), or None if no chokepoint
+                                      has any usable data
+      mean_score     float | None -- equal-weight mean, shown for context
+      worst_chokepoint str | None -- name of the chokepoint driving `score`
       category       str | None
       successful     list of per-chokepoint result dicts
       excluded       list[str] of human-readable exclusion reasons
       fallback_notes list[str] of any non-live data source notices
 
     A chokepoint can be scored from events or articles alone; the missing
-    component is neutralised by calculate_current_risk(). A chokepoint with
+    component's weight is redistributed by calculate_current_risk(). With
+    partial coverage the route score is a lower bound. A chokepoint with
     neither source is excluded, never scored as zero. `is_complete` tells
     callers whether a route is safe to compare with other full-coverage routes.
     """
@@ -62,10 +66,13 @@ def score_route(
             fallback_notes.append(article_status["message"])
 
         score, scored_events = calculate_current_risk(events, articles)
-        if events.empty:
-            data_basis = "Article signal + neutral event component"
-        elif articles.empty:
-            data_basis = "Event signal + neutral article component"
+        if score["composite_score"] is None:
+            excluded.append(f"{chokepoint.name}: event/article data had no usable numeric values")
+            continue
+        if score["event_score"] is None:
+            data_basis = "Article signal only (event weight redistributed)"
+        elif score["sentiment_score"] is None:
+            data_basis = "Event signal only (article weight redistributed)"
         else:
             data_basis = "Event + article signals"
         successful.append({
@@ -78,13 +85,20 @@ def score_route(
 
     if not successful:
         return {
-            "score": None, "category": None, "successful": [], "excluded": excluded,
-            "fallback_notes": fallback_notes, "is_complete": False,
+            "score": None, "mean_score": None, "worst_chokepoint": None, "category": None,
+            "successful": [], "excluded": excluded, "fallback_notes": fallback_notes, "is_complete": False,
         }
 
-    route_score = sum(item["score"]["composite_score"] for item in successful) / len(successful)
+    # Weakest-link aggregation (issue #7): one closed chokepoint blocks the
+    # whole route, so the route is as risky as its riskiest observed
+    # chokepoint. The mean is kept for context only.
+    worst = max(successful, key=lambda item: item["score"]["composite_score"])
+    route_score = worst["score"]["composite_score"]
+    mean_score = sum(item["score"]["composite_score"] for item in successful) / len(successful)
     return {
         "score": route_score,
+        "mean_score": mean_score,
+        "worst_chokepoint": worst["chokepoint"].name,
         "category": risk_category(route_score),
         "successful": successful,
         "excluded": excluded,

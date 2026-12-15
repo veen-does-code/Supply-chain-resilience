@@ -1,83 +1,113 @@
-"""Experimental next-snapshot risk forecast used by the live dashboard.
+"""Experimental next-snapshot risk forecast, gated by a walk-forward backtest.
 
-The models train on the bundled daily history and use only risk-series
-features that can also be collected for any live route: latest score, prior
-score, one-step change, and a three-observation mean.  This makes the live
-input schema explicit and avoids filling unavailable route features with
-invented values.
+Issues #5 and #15: the earlier version trained Linear/Logistic Regression on
+a historical series built with a *different* formula from the live score, and
+deployed it even though both models lost to simple baselines.
+
+This version:
+* only uses univariate methods that learn from the series being forecast,
+  so there is never a train/serve formula mismatch;
+* backtests every candidate walk-forward on the bundled historical daily
+  event-risk series (built with the same ``risk_model.event_risk`` used live);
+* deploys the method with the lowest backtest MAE. Persistence ("next =
+  current") is always a candidate, so a model is only used if it beats it.
 """
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
-from sklearn.linear_model import LinearRegression, LogisticRegression
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 
-from risk_model import normalise_goldstein, normalise_tone, risk_category
+from risk_model import event_risk, risk_category
 
 
 HISTORY_FILE = Path(__file__).with_name("historical_events.csv")
-FEATURES = ["risk_score", "risk_score_lag_1", "risk_score_change_1", "risk_score_mean_3"]
 MINIMUM_LIVE_OBSERVATIONS = 3
+EWMA_ALPHA = 0.5
+AR_MINIMUM_POINTS = 8
 
 
-def _historical_risk_series() -> pd.DataFrame:
-    """Build the corrected composite-risk series used for model training."""
-    data = pd.read_csv(HISTORY_FILE)
-    data["date"] = pd.to_datetime(data["date"])
-    data = data.sort_values("date").reset_index(drop=True)
-    goldstein_risk = normalise_goldstein(data["avg_goldstein"])
-    tone_risk = normalise_tone(data["avg_tone"])
-    event_risk = 100 * (0.60 * goldstein_risk + 0.40 * tone_risk)
-    data["risk_score"] = 0.60 * event_risk + 0.40 * (100 * tone_risk)
-    data["risk_score_lag_1"] = data["risk_score"].shift(1)
-    data["risk_score_change_1"] = data["risk_score"].diff(1)
-    data["risk_score_mean_3"] = data["risk_score"].rolling(3, min_periods=3).mean()
-    data["next_risk"] = data["risk_score"].shift(-1)
-    data["next_risk_up"] = (data["next_risk"] > data["risk_score"]).astype("Int64")
-    return data.dropna(subset=FEATURES + ["next_risk"]).reset_index(drop=True)
+def _persistence(series: np.ndarray) -> float:
+    return float(series[-1])
+
+
+def _ewma(series: np.ndarray) -> float:
+    return float(pd.Series(series).ewm(alpha=EWMA_ALPHA, adjust=False).mean().iloc[-1])
+
+
+def _ar1(series: np.ndarray) -> float | None:
+    """One-lag linear autoregression fitted on the series itself."""
+    if len(series) < AR_MINIMUM_POINTS:
+        return None
+    previous, following = series[:-1], series[1:]
+    if np.allclose(previous, previous[0]):
+        return None
+    slope, intercept = np.polyfit(previous, following, 1)
+    return float(intercept + slope * series[-1])
+
+
+METHODS = {
+    "Persistence (next = current)": _persistence,
+    f"EWMA (alpha={EWMA_ALPHA})": _ewma,
+    "AR(1) linear regression": _ar1,
+}
+
+
+def historical_series() -> pd.Series:
+    """Daily event-risk (0..100) from the bundled history, same formula as live."""
+    data = pd.read_csv(HISTORY_FILE).sort_values("date")
+    return (100 * event_risk(data["avg_goldstein"], data["avg_tone"])).dropna().reset_index(drop=True)
+
+
+def backtest(series: pd.Series, warmup: int = 10) -> dict[str, float]:
+    """Walk-forward one-step MAE for every method, trained only on the past."""
+    values = series.to_numpy(dtype=float)
+    errors: dict[str, list[float]] = {name: [] for name in METHODS}
+    for cut in range(warmup, len(values)):
+        past, actual = values[:cut], values[cut]
+        for name, method in METHODS.items():
+            prediction = method(past)
+            if prediction is None:
+                prediction = _persistence(past)
+            errors[name].append(abs(prediction - actual))
+    return {name: float(np.mean(values_)) for name, values_ in errors.items() if values_}
+
+
+@lru_cache(maxsize=1)
+def selected_method() -> tuple[str, dict[str, float]]:
+    """Pick the lowest-MAE method from the historical backtest (cached)."""
+    try:
+        scores = backtest(historical_series())
+    except (OSError, KeyError, ValueError):
+        return "Persistence (next = current)", {}
+    if not scores:
+        return "Persistence (next = current)", {}
+    return min(scores, key=scores.get), scores
 
 
 def forecast_next_snapshot(history: pd.DataFrame) -> dict | None:
-    """Forecast the next route observation, or return None until history is sufficient.
-
-    `history` must contain the current route's time-ordered `risk_score`.
-    The function is deterministic and trains only on local bundled data.
-    """
+    """Forecast the next route observation, or return None until history is sufficient."""
     if len(history) < MINIMUM_LIVE_OBSERVATIONS:
         return None
-
-    scores = pd.to_numeric(history["risk_score"], errors="coerce").dropna()
+    scores = pd.to_numeric(history["risk_score"], errors="coerce").dropna().to_numpy(dtype=float)
     if len(scores) < MINIMUM_LIVE_OBSERVATIONS:
         return None
-    scores = scores.iloc[-MINIMUM_LIVE_OBSERVATIONS:]
-    live_features = pd.DataFrame([{
-        "risk_score": scores.iloc[-1],
-        "risk_score_lag_1": scores.iloc[-2],
-        "risk_score_change_1": scores.iloc[-1] - scores.iloc[-2],
-        "risk_score_mean_3": scores.mean(),
-    }])
 
-    training = _historical_risk_series()
-    x_train = training[FEATURES]
-
-    regressor = Pipeline([("scale", StandardScaler()), ("model", LinearRegression())])
-    regressor.fit(x_train, training["next_risk"])
-    predicted_score = float(regressor.predict(live_features)[0])
-    predicted_score = max(0.0, min(100.0, predicted_score))
-
-    classifier = Pipeline([("scale", StandardScaler()), ("model", LogisticRegression(max_iter=2_000, random_state=42))])
-    classifier.fit(x_train, training["next_risk_up"].astype(int))
-    probability_up = float(classifier.predict_proba(live_features)[0, list(classifier.classes_).index(1)])
+    method_name, backtest_mae = selected_method()
+    prediction = METHODS[method_name](scores)
+    if prediction is None:  # e.g. AR(1) selected but too few live points yet
+        method_name = "Persistence (next = current)"
+        prediction = _persistence(scores)
+    prediction = max(0.0, min(100.0, prediction))
 
     return {
-        "predicted_score": predicted_score,
-        "predicted_category": risk_category(predicted_score),
-        "change_from_current": predicted_score - float(scores.iloc[-1]),
-        "probability_up": probability_up,
-        "training_observations": len(training),
-        "live_observations": len(history),
+        "predicted_score": prediction,
+        "predicted_category": risk_category(prediction),
+        "change_from_current": prediction - float(scores[-1]),
+        "method": method_name,
+        "backtest_mae": backtest_mae,
+        "live_observations": len(scores),
     }
