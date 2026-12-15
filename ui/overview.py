@@ -22,19 +22,19 @@ def render(ctx: RouteContext) -> None:
 
     st.subheader(route_label)
     score_column, components_column, coverage_column, forecast_column = st.columns(4)
-    score_column.metric("Route risk (weakest link)", f"{route_score:.2f} / 100")
-    score_column.caption(f"Driven by {result['worst_chokepoint']} • route mean {result['mean_score']:.1f}")
+    score_column.metric("Route risk (weakest link)", f"{route_score:.1f} / 100")
+    interval = result.get("interval")
+    range_text = f"90% range {interval[0]:.1f}–{interval[1]:.1f} • " if interval else ""
+    score_column.caption(f"{range_text}driven by {result['worst_chokepoint']} • route mean {result['mean_score']:.1f}")
     with components_column:
         st.metric("Usable chokepoints", f"{len(successful)} / {len(route)}")
         medium_cut, high_cut = risk_thresholds()
         st.caption(f"Thresholds: MEDIUM ≥ {medium_cut:.1f}, HIGH ≥ {high_cut:.1f}")
     with coverage_column:
-        event_values = [item["score"]["event_score"] for item in successful if item["score"]["event_score"] is not None]
-        sentiment_values = [item["score"]["sentiment_score"] for item in successful if item["score"]["sentiment_score"] is not None]
-        average_event = f"{sum(event_values) / len(event_values):.1f}" if event_values else "n/a"
-        average_sentiment = f"{sum(sentiment_values) / len(sentiment_values):.1f}" if sentiment_values else "n/a"
-        st.metric("Average components", f"{average_event} / {average_sentiment}")
-        st.caption("Event / VADER")
+        events_total = sum(item["score"]["event_count"] for item in successful)
+        articles_total = sum(item["score"]["article_count"] for item in successful)
+        st.metric("Evidence", f"{events_total:,} events / {articles_total:,} articles")
+        st.caption("Sample size behind the scores; small samples have wide ranges.")
     with forecast_column:
         if forecast is None:
             st.metric("Forecast", "Collecting history")
@@ -59,8 +59,32 @@ def render(ctx: RouteContext) -> None:
             "It is useful for monitoring, but not suitable for ranking against a fully covered route."
         )
     st.subheader("Per-chokepoint breakdown")
+
+    def interval_text(score: dict) -> str:
+        return f"{score['interval'][0]:.1f}–{score['interval'][1]:.1f}" if score["interval"] else "n/a"
+
     breakdown = pd.DataFrame([
-        {"Chokepoint": item["chokepoint"].name, "Risk score": item["score"]["composite_score"], "Category": item["score"]["category"], "Data basis": item["data_basis"], "Event risk (60%)": item["score"]["event_score"], "VADER risk (40%)": item["score"]["sentiment_score"], "Events": len(item["events"]), "Articles": len(item["articles"])}
+        {
+            "Chokepoint": item["chokepoint"].name,
+            "Risk score": item["score"]["composite_score"],
+            "90% range": interval_text(item["score"]),
+            "Category": item["score"]["category"],
+            "Event risk (50%)": item["score"]["event_score"],
+            "VADER risk (30%)": item["score"]["sentiment_score"],
+            "Coverage anomaly (20%)": item["score"]["anomaly_score"],
+            "Conflict share": item["score"]["conflict_share"],
+            "Events": item["score"]["event_count"],
+            "Articles": item["score"]["article_count"],
+            "Data basis": item["data_basis"],
+        }
         for item in successful
     ])
-    st.dataframe(breakdown, width="stretch", hide_index=True, column_config={"Risk score": st.column_config.NumberColumn(format="%.2f"), "Event risk (60%)": st.column_config.NumberColumn(format="%.2f"), "VADER risk (40%)": st.column_config.NumberColumn(format="%.2f")})
+    number = st.column_config.NumberColumn(format="%.1f")
+    st.dataframe(breakdown, width="stretch", hide_index=True, column_config={
+        "Risk score": number, "Event risk (50%)": number, "VADER risk (30%)": number, "Coverage anomaly (20%)": number,
+        "Conflict share": st.column_config.NumberColumn(format="percent"),
+    })
+    st.caption(
+        "Weights shown are defaults; a missing component's weight is redistributed. The 90% range is a bootstrap "
+        "over the events and articles behind each score."
+    )

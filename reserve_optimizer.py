@@ -44,6 +44,27 @@ PEAK_COST = 2.0
 EARLY_PREFERENCE = 1e-4
 DEFAULT_MAX_RELEASE = 0.30
 
+# India's reserve position (issue #30). Days are days of crude demand.
+INDIA_IMPORTS_MBPD = 4.93  # June 2026 crude imports, Kpler via Kotak Securities (2 Jul 2026)
+RESERVE_PRESETS: dict[str, dict] = {
+    "India SPR, current fill (~6 days)": {
+        "days": 6.1,
+        "source": "ISPRL held ~3.372 MMT, ~64% of its 5.33 MMT capacity (Rajya Sabha reply, Mar 2026); "
+                  "full capacity covers ~9.5 days, so current fill ≈ 6.1 days.",
+    },
+    "India SPR, full capacity (9.5 days)": {
+        "days": 9.5,
+        "source": "ISPRL caverns at Visakhapatnam (1.33 MMT), Mangaluru (1.5) and Padur (2.5): 5.33 MMT ≈ 39 million "
+                  "barrels ≈ 9.5 days of demand (Ministry of Petroleum and Natural Gas, 2026).",
+    },
+    "India SPR + oil companies' stocks (74 days)": {
+        "days": 74.0,
+        "source": "Total national storage for crude and products incl. oil marketing companies' 64.5 days "
+                  "(Ministry of Petroleum and Natural Gas, Mar 2026). Commercial stocks are not all freely releasable.",
+    },
+    "Custom": {"days": 30.0, "source": "User-defined reserve."},
+}
+
 
 def supply_gap_profile(projected_risk: float, horizon_days: int) -> np.ndarray:
     """Daily gap as a fraction of demand: 0 at the MEDIUM threshold, up to 45% at risk 100, escalating over the horizon."""
