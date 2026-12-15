@@ -5,7 +5,7 @@ from __future__ import annotations
 import plotly.express as px
 import streamlit as st
 
-from reserve_optimizer import optimise_reserve_drawdown
+from reserve_optimizer import INDIA_IMPORTS_MBPD, RESERVE_PRESETS, optimise_reserve_drawdown
 from ui.context import RouteContext
 
 
@@ -13,17 +13,27 @@ def render(ctx: RouteContext, scenario: dict) -> None:
 
     st.subheader("Strategic Reserve Optimisation Agent")
     st.caption(
-        "Models a conservative reserve drawdown schedule against the current digital-twin stress scenario. "
-        "All quantities are expressed as days of normal import demand."
+        "Models a reserve drawdown schedule against the current digital-twin stress scenario. All quantities are in "
+        "days of normal crude demand. Defaults use India's published reserve position."
     )
     reserve_controls, reserve_summary = st.columns([1, 1.4])
     with reserve_controls:
-        reserve_days = st.slider("Available strategic reserve (days)", 15, 120, 60)
-        safety_floor = st.slider("Protected safety floor (days)", 0, reserve_days - 1, min(20, reserve_days - 1))
+        preset = st.selectbox("Reserve position", list(RESERVE_PRESETS), index=0)
+        preset_days = RESERVE_PRESETS[preset]["days"]
+        if preset == "Custom":
+            reserve_days = st.slider("Available reserve (days)", 1.0, 120.0, preset_days, step=0.5)
+        else:
+            reserve_days = preset_days
+            st.caption(f"{RESERVE_PRESETS[preset]['source']}")
+        st.caption(f"≈ {reserve_days * INDIA_IMPORTS_MBPD:.0f} million barrels at India's ~{INDIA_IMPORTS_MBPD} mb/d of crude imports.")
+        safety_floor = st.slider(
+            "Protected safety floor (days)", 0.0, float(max(0.5, reserve_days - 0.5)),
+            float(round(min(2.0, reserve_days / 3), 1)), step=0.5,
+        )
         horizon_days = st.select_slider("Planning horizon", options=[7, 14, 21, 30], value=14, format_func=lambda days: f"{days} days")
         max_release = st.slider(
             "Max release rate (% of daily demand)", 5, 100, 30, step=5,
-            help="Physical limit on how fast the reserve can be drawn down each day.",
+            help="Assumed physical limit on how fast the reserve can be drawn down each day (not a published figure).",
         )
     reserve_schedule, reserve_result = optimise_reserve_drawdown(
         scenario["projected_risk"], reserve_days, safety_floor, horizon_days, max_release / 100

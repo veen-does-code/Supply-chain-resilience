@@ -563,8 +563,11 @@ def _legacy_article_snapshot(chokepoint: Chokepoint) -> tuple[pd.DataFrame, dict
     return normalised, _status("local", fetched_at, "Showing the bundled Hormuz/Iran article snapshot; live data is unavailable.")
 
 
-def load_articles(chokepoint: Chokepoint, force_offline: bool = False) -> tuple[pd.DataFrame, dict[str, str]]:
+def load_articles(chokepoint: Chokepoint, force_offline: bool = False, bundled_only: bool = False) -> tuple[pd.DataFrame, dict[str, str]]:
     """Return live articles, with per-chokepoint cache and local fallback.
+
+    ``bundled_only`` (replay mode) skips live and cached data and uses only
+    the bundled snapshot, so replayed scores match the replayed date.
 
     A live fetch that genuinely finds nothing (even at the widest search
     window) is NOT cached -- writing an empty result would silently destroy
@@ -572,6 +575,11 @@ def load_articles(chokepoint: Chokepoint, force_offline: bool = False) -> tuple[
     day. In that case we fall through to cache/legacy exactly as if the
     fetch had failed outright.
     """
+    if bundled_only:
+        local = _legacy_article_snapshot(chokepoint)
+        if local:
+            return local
+        raise LiveDataError(f"No bundled article data is available for {chokepoint.name}.")
     if not force_offline:
         try:
             articles, window = _fetch_live_articles(chokepoint)
@@ -591,3 +599,32 @@ def load_articles(chokepoint: Chokepoint, force_offline: bool = False) -> tuple[
     if local:
         return local
     raise LiveDataError(f"No compatible cached or local article data is available for {chokepoint.name}.")
+
+
+# --- replay mode (issue #35) -----------------------------------------------------
+
+REPLAY_DIRECTORY = Path(__file__).with_name("data") / "replay"
+
+
+def available_replays() -> list[str]:
+    """Dates (YYYY-MM-DD) with a saved replay snapshot, newest first."""
+    if not REPLAY_DIRECTORY.exists():
+        return []
+    return sorted((path.stem for path in REPLAY_DIRECTORY.glob("*.json")), reverse=True)
+
+
+def load_replay(day: str) -> tuple[pd.DataFrame, dict[str, str]]:
+    """Load a saved day of chokepoint events (built by scripts/build_history.py --replay-date).
+
+    The status carries the day's global event count, so coverage anomalies are
+    computed exactly as they would have been live, and source "replay" tells
+    route scoring to use only bundled articles.
+    """
+    metadata = json.loads((REPLAY_DIRECTORY / f"{day}.json").read_text(encoding="utf-8"))
+    raw = pd.read_csv(REPLAY_DIRECTORY / f"{day}_events.csv.gz", dtype={"EventCode": str, "EventBaseCode": str, "EventRootCode": str})
+    events = _normalise_event_frame(raw)
+    if events is None:
+        raise LiveDataError(f"The {day} replay snapshot did not match the expected format.")
+    status = _status("replay", f"{day}T23:59:59+00:00", f"Replaying saved GDELT events from {day}.", scope="")
+    status["global_events"] = str(metadata["global_events"])
+    return events, status

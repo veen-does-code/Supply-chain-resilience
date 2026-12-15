@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 
 import pandas as pd
 import streamlit as st
 
 from history_store import load_history, record_observation
-from live_gdelt import LiveDataError, load_event_data
+from live_gdelt import LiveDataError, available_replays, load_event_data, load_replay
 from ml_forecast import forecast_next_snapshot
 from route_scoring import score_route
 from routes import DEFAULT_VARIANT, REGIONS, route_variants
-from ui import evidence, method, orchestrator, overview, reserve, trend, twin
+from ui import evidence, method, orchestrator, overview, reserve, trend, twin, validation
 from ui.context import RouteContext, route_path_label
 
 st.set_page_config(page_title="Energy Route Risk", page_icon="⚡", layout="wide")
@@ -21,6 +22,11 @@ st.set_page_config(page_title="Energy Route Risk", page_icon="⚡", layout="wide
 @st.cache_data(ttl=300, show_spinner=False)
 def load_latest_events(refresh_nonce: int, offline: bool) -> tuple[pd.DataFrame, dict[str, str]]:
     return load_event_data(force_offline=offline)
+
+
+@st.cache_data(show_spinner=False)
+def load_replay_events(day: str) -> tuple[pd.DataFrame, dict[str, str]]:
+    return load_replay(day)
 
 
 def friendly_time(value: str) -> str:
@@ -54,7 +60,21 @@ def main() -> None:
             variant = st.radio("Routing", list(variants), help="Alternative sea routes for this pair, e.g. a Cape of Good Hope diversion around the Red Sea.")
         elif variants:
             variant = next(iter(variants))
-        offline = st.toggle("Use offline/cached data", help="Skip live requests and use the latest saved data available on this device.")
+        offline = st.toggle(
+            "Use offline/cached data", value=os.environ.get("ENERGY_RISK_OFFLINE") == "1",
+            help="Skip live requests and use the latest saved data available on this device.",
+        )
+        replays = available_replays()
+        replay_day = None
+        if replays:
+            replay_on = st.toggle(
+                f"Replay a saved crisis day ({replays[0]})",
+                help="Demo mode: score routes from a saved day of GDELT events (Hormuz vessel attacks, Aug 2026) "
+                     "instead of live data. Replayed scores are not added to the trend history.",
+            )
+            if replay_on:
+                replay_day = st.selectbox("Replay date", replays) if len(replays) > 1 else replays[0]
+                offline = True
         if st.button("Refresh live data", type="primary", disabled=offline):
             st.session_state.refresh_nonce += 1
 
@@ -76,16 +96,21 @@ def main() -> None:
     st.caption("Chokepoint-modeled route, not real-time vessel tracking.")
     with st.expander("How this route and score are modeled"):
         st.write(route_path_label(start, route, end))
-        st.write("The fixed chokepoint rules are an illustrative shortcut, not precise geospatial routing. Each usable chokepoint score combines 60% GDELT Event risk and 40% VADER article-sentiment risk; the route score is the highest chokepoint score (weakest link), because one disrupted chokepoint can block the whole route.")
+        st.write("The fixed chokepoint rules are an illustrative shortcut, not precise geospatial routing. Each chokepoint score combines 50% GDELT event risk (Goldstein, tone, conflict share), 30% VADER headline sentiment and 20% coverage anomaly; the route score is the highest chokepoint score (weakest link), because one disrupted chokepoint can block the whole route. See the Method tab.")
 
     try:
         with st.spinner("Checking the latest data source..."):
-            all_events, event_status = load_latest_events(st.session_state.refresh_nonce, offline)
+            if replay_day:
+                all_events, event_status = load_replay_events(replay_day)
+            else:
+                all_events, event_status = load_latest_events(st.session_state.refresh_nonce, offline)
     except LiveDataError:
         st.info("Live data is unavailable and no saved snapshot is available yet. Try again on a working network, or use the bundled snapshot for a Hormuz route.")
         st.stop()
 
-    if event_status["source"] == "live":
+    if event_status["source"] == "replay":
+        st.warning(f"**Replay mode:** {event_status['message']} Scores show how this route looked that day, not now.")
+    elif event_status["source"] == "live":
         st.caption(f"Live data loaded • {friendly_time(event_status['fetched_at'])}")
     else:
         st.info(f"{event_status['message']} Saved {friendly_time(event_status['fetched_at'])}.")
@@ -103,7 +128,10 @@ def main() -> None:
     successful = result["successful"]
     route_score = result["score"]
     category = result["category"]
-    trend_history = record_live_observation(route_label, route_score, event_status["fetched_at"], event_status["source"])
+    if event_status["source"] == "replay":
+        trend_history = load_history(route_label)  # replayed days never enter the live trend
+    else:
+        trend_history = record_live_observation(route_label, route_score, event_status["fetched_at"], event_status["source"])
     forecast = forecast_next_snapshot(trend_history)
 
     ctx = RouteContext(
@@ -112,8 +140,8 @@ def main() -> None:
         successful=successful, route_score=route_score, category=category,
         trend_history=trend_history, forecast=forecast,
     )
-    overview_tab, twin_tab, reserve_tab, orchestrator_tab, evidence_tab, trend_tab, method_tab = st.tabs(
-        ["Overview", "Digital Twin", "Strategic Reserve", "Procurement Orchestrator", "Evidence", "Trend", "Method"]
+    overview_tab, twin_tab, reserve_tab, orchestrator_tab, evidence_tab, trend_tab, validation_tab, method_tab = st.tabs(
+        ["Overview", "Digital Twin", "Strategic Reserve", "Procurement Orchestrator", "Evidence", "Trend", "Validation", "Method"]
     )
 
     with overview_tab:
@@ -128,6 +156,8 @@ def main() -> None:
         evidence.render(ctx)
     with trend_tab:
         trend.render(ctx)
+    with validation_tab:
+        validation.render(ctx)
     with method_tab:
         method.render(ctx)
 

@@ -29,43 +29,67 @@ live GDELT event and news data. Built for Problem Statement 1
 
 For each chokepoint on the modeled route:
 
-- **Event risk** = 60% × `goldstein_risk_component` + 40% × `tone_risk`,
-  computed per GDELT event and aggregated weighted by `NumMentions`.
-  - `goldstein_risk_component` maps `GoldsteinScale` (−10 conflict .. +10
-    cooperation) linearly to 1..0.
-  - `tone_risk` maps `AvgTone` through a logistic curve,
-    `1 / (1 + exp(tone / 3))`: neutral tone → 0.5, −3 → 0.73, −10 → 0.97.
-    Real GDELT tone sits within roughly ±10, so a linear ±100 scale left
-    tone almost constant. The curve never clips, so −40 still scores higher
-    than −10.
-- **Sentiment risk** = mean of `(1 − VADER compound) / 2` over recent
-  articles matching the chokepoint's search terms.
-- **Chokepoint composite** = 60% Event risk + 40% Sentiment risk. If one
-  source has no usable data, its weight goes to the other source; it is
-  **not** filled with a neutral value. A chokepoint with neither is excluded.
+- **Event risk** = 40% Goldstein + 25% tone + 35% **conflict indicator**
+  per GDELT event, averaged weighted by `NumMentions`.
+  - Goldstein (−10 conflict .. +10 cooperation) maps linearly to 1..0.
+  - Tone uses a logistic curve, `1 / (1 + exp(tone / 3))`. Real GDELT tone
+    sits within roughly ±10, and the curve never clips.
+  - The conflict indicator is 1 for QuadClass 3–4 (verbal or material
+    conflict). Goldstein scores the event *type*, and during a crisis most
+    coverage is talks and statements, which Goldstein reads as cooperative.
+    The conflict share catches what Goldstein misses.
+- **Sentiment risk** = mean of `(1 − VADER compound) / 2` over relevant
+  headlines (see below).
+- **Coverage anomaly** measures how far today's share of all GDELT events
+  at this chokepoint sits above the chokepoint's own baseline. It's net of
+  shifts common to every chokepoint that day; global GDELT volume roughly
+  halves at weekends, for example. 0 means normal, 100 means +3 SD.
+- **Chokepoint composite** = 50% event + 30% sentiment + 20% anomaly. A
+  component with no usable data has its weight redistributed instead of
+  being filled with a neutral value. A chokepoint with no data is excluded.
 - **Route score** = the **highest** chokepoint composite (weakest link),
   because one disrupted chokepoint can block the whole route. The route mean
-  and the chokepoint driving the score are shown for context. With partial
-  coverage the route score is a lower bound.
-- **Category**: thresholds are calibrated from the bundled historical daily
-  series (`historical_events.csv`): MEDIUM from its median, HIGH from its
-  85th percentile (currently 62.5 and 71.4). HIGH therefore means "unusually
-  high compared with the recorded baseline".
+  and the driving chokepoint are shown for context. With partial coverage
+  the route score is a lower bound.
+- **Uncertainty**: every score has a 90% range from a bootstrap over its
+  events and articles. The route range uses the weakest link draw by draw.
+  Sample sizes are shown next to every score.
+- **Categories** are calibrated on the pooled daily history of all eight
+  chokepoints (`data/chokepoint_daily.csv`): MEDIUM from the median, HIGH
+  from the 85th percentile (currently **33.5** and **45.0**). They're pooled
+  rather than per-chokepoint so a chokepoint in a months-long crisis isn't
+  re-normalised into looking "normal". The history has no article
+  sentiment, so the thresholds are set on event + anomaly scores.
+
+### Daily history
+
+`scripts/build_history.py` turns GDELT 1.0 daily Event exports into
+`data/chokepoint_daily.csv`: per chokepoint per day, the event count, global
+event count, and mention-weighted Goldstein, tone and conflict components.
+It uses the same `filter_events()` as the live app. The bundled history
+covers **1–20 August 2026** (20 days × 8 chokepoints). It powers the coverage
+baselines, threshold calibration, the forecast backtest, the validation
+below and the replay snapshot. Extend it with:
+
+```bash
+python scripts/build_history.py --download --start 2026-06-01 --end 2026-07-31
+```
+
+More days give better baselines. The current 20 days fall inside the 2026
+Hormuz crisis, so Hormuz's own baseline is a crisis baseline.
 
 ### Correction record
 
-- An early version clipped `AvgTone` to ±10, which collapsed distinct
-  values (−40 and −10 scored the same). That gave **57.82/100** on the
-  bundled Iran/Hormuz data.
-- The next version scaled linearly over ±100, which gave **52.49/100**.
-  But it squashed real tones into a ~0.46–0.59 risk band, so tone barely
-  affected the score.
-- The current logistic mapping fixes both problems. Together with
-  calibrated thresholds, weakest-link routing, weight redistribution,
-  headline relevance filtering and the domain sentiment lexicon, the bundled
-  Hormuz snapshot now scores about **62.2/100**, just below the calibrated
-  MEDIUM line (62.5). Compare it with the calibrated thresholds, not with the
-  old fixed 25/50 cut-offs. Update any slides that cite 57.82 or 52.49.
+- An early version clipped `AvgTone` to ±10 (**57.82** on the bundled
+  Iran/Hormuz data). A later linear ±100 version (**52.49**) squashed real
+  tones into a ~0.46–0.59 band.
+- The logistic tone curve, weakest-link routing and relevance filtering then
+  gave **62.2**, which was still LOW, because Goldstein reads crisis-era talks
+  as cooperative.
+- With the conflict indicator and history-calibrated thresholds, the same
+  bundled blockade snapshot scores **56.7 (90% range 53.2–59.6): HIGH**. Its
+  event risk alone (52.0) is above the HIGH line, so the category does not
+  depend on sentiment. Update any slides that cite 57.82, 52.49 or 62.2.
 
 ## Experimental forecast
 
@@ -76,13 +100,58 @@ live score.
 
 The live app (`ml_forecast.py`) therefore uses only methods that learn from
 the series being forecast: persistence, EWMA and a one-lag linear
-autoregression. Each is backtested walk-forward on the historical daily
-event-risk series, built with the same formula as the live score, and the
+autoregression. Each is backtested walk-forward on every chokepoint's daily
+history, scored with the same formula as the live score, and the
 lowest-error method is deployed. Persistence is always a candidate, so a
-model is only used if it beats it. EWMA currently wins (MAE 5.16 vs 6.05
-for persistence). The forecast appears after three live observations of a
+model is only used if it beats it. AR(1) currently wins narrowly (MAE 4.70
+vs 4.75 for EWMA and 5.47 for persistence). Until a route has the 8
+observations AR(1) needs, the next-best method (EWMA) is used. The forecast appears after three live observations of a
 route. It is labelled experimental and kept separate from the current-risk
 score.
+
+## Evidence tab
+
+For each chokepoint, the **Evidence** tab lists the events with the largest
+share of its mention-weighted event risk: CAMEO event type, actors, QuadClass,
+Goldstein, tone, mentions and a source link. Below them are the headlines
+behind the sentiment score. Together they show *why* a score is what it is.
+
+## Validation: does the score track reality?
+
+The **Validation** tab (and `validation.py`) runs three checks on the
+bundled daily history, scored with the live formula. The window is only 20
+days, so these results are indicative, and each comes with a p-value or a
+sample size.
+
+![Event study](docs/event_study.png)
+
+1. **Event study (Strait of Hormuz).** Five vessel attacks between 3 and
+   17 Aug 2026 are listed with sources in `data/incidents.csv`. On attack
+   days plus one day for reporting, Hormuz averages **39.7**
+   vs **36.1** on other days (**+3.6**,
+   permutation p = 0.13). The rise comes mainly from the coverage
+   anomaly (+11.2). Event risk alone barely moves
+   (+0.6), because the whole window sits inside an
+   ongoing crisis. Hormuz is above the other chokepoints' median on
+   70% of days (mean rank 3.8 of 8). It usually
+   ranks below Bab-el-Mandeb, where Yemen-related events carry an even higher
+   conflict share.
+2. **Market check (Brent).** Hormuz's daily score correlates with Brent's
+   same-day absolute move at **r = 0.56** (p = 0.06,
+   n = 14 trading days). With the *next* day's move the correlation is
+   r = -0.01. The score moves with the market, but there's no
+   evidence that it leads it. Brent: EIA daily spot prices via the
+   datasets/oil-prices project (`data/brent_daily.csv`).
+3. **Weight sensitivity.** With each weight at ×0.8 and ×1.2 (thresholds
+   recalibrated each time), at least **94%** of chokepoint-days
+   keep their category, daily rankings stay at **ρ ≥ 0.977**,
+   and no score moves by more than 3.8 points. The sentiment
+   weight, which the history can't test, is checked on the current route in
+   the tab.
+
+To strengthen these results, extend the history (`scripts/build_history.py
+--download …`), add incidents to `data/incidents.csv`, and run
+`python scripts/plot_validation.py` to redraw the chart.
 
 ## Adaptive Procurement Orchestrator
 
@@ -95,6 +164,14 @@ via Suez vs via the Cape of Good Hope. Each option goes through the
 by current modeled risk. Cape diversions are labelled with their sourced
 transit penalty (~10–16 days vs Suez). Pairs with more than one routing
 also get a **Routing** selector in the sidebar.
+
+**Risk vs transit time.** Each option also shows approximate one-way
+transit days, computed along a hand-built sea-lane graph (`transit.py`: ports,
+chokepoints and offshore waypoints) at 14 knots. That speed reproduces the
+EIA's voyage times for Persian Gulf → Amsterdam-Rotterdam-Antwerp: ~19 days
+via Suez and ~35 via the Cape. A scatter chart marks the **Pareto-efficient**
+options, where nothing else is both lower-risk and faster. The
+recommendation states the trade-off, e.g. "LOW risk, +16.2 days of transit".
 
 The tab ranks **modeled current risk only**, not cost, contract lead time,
 refinery compatibility, or the real-world feasibility of switching
@@ -139,6 +216,17 @@ instruction.
 
 ## Strategic Reserve Optimisation Agent
 
+**Defaults use India's published reserve position**, in days of crude demand:
+
+| Preset | Days | Basis |
+|---|---|---|
+| India SPR, current fill (default) | ~6.1 | ISPRL held ~3.372 MMT, ~64% of 5.33 MMT capacity (Rajya Sabha reply, Mar 2026) |
+| India SPR, full capacity | 9.5 | Visakhapatnam 1.33 + Mangaluru 1.5 + Padur 2.5 MMT ≈ 39 million barrels |
+| SPR + oil companies' stocks | 74 | National storage incl. OMCs' 64.5 days (Ministry of Petroleum and Natural Gas) |
+
+Days convert to barrels at India's ~4.93 mb/d of crude imports (June 2026,
+Kpler). The release-rate limit is an assumption, not a published figure.
+
 The **Strategic Reserve** tab solves a small **linear program**
 (`scipy.optimize.linprog`, HiGHS) for the day-by-day reserve drawdown under
 the risk scenario currently set in the Digital Twin. All quantities are in
@@ -160,18 +248,57 @@ demand at risk 100). It is not a real demand or supply forecast. Inventory
 quality, refinery constraints, contracts, and physical logistics are outside
 this model.
 
+## Demo replay mode
+
+The sidebar toggle **Replay a saved crisis day** loads the bundled snapshot
+of 18 Aug 2026 (`data/replay/`). That was the day after a fatal strike on a
+vessel at Hormuz. Every chokepoint has data that day, so the demo reliably
+shows Persian Gulf → Europe via Suez as **HIGH (48.5)**, driven by
+Bab-el-Mandeb. The Orchestrator then recommends a LOW-risk Cape option and
+states its transit-time cost. None of this depends on venue Wi-Fi or on
+the day's news. Replayed scores are never added to the trend history. Save
+another day with `scripts/build_history.py --replay-date YYYY-MM-DD`.
+
+## Alerts
+
+`scripts/run_alerts.py` scores every route in `alerts.json` with the
+dashboard's pipeline. It sends one message when any route's category
+**rises** (LOW→MEDIUM/HIGH, MEDIUM→HIGH) since the last run. The first run
+only records a baseline. `.github/workflows/alerts.yml` runs it hourly on
+GitHub Actions and keeps state in the Actions cache.
+
+Configure delivery with repository secrets (Settings → Secrets and
+variables → Actions):
+
+- **Telegram:** `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
+- **Email:** `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`,
+  `ALERT_EMAIL_TO`, `ALERT_EMAIL_FROM`
+
+With no secrets it's a dry run that prints to the log. Locally:
+
+```bash
+python scripts/run_alerts.py --offline
+```
+
 ## Files
 
 | File | Purpose |
 |---|---|
 | `app.py` | Streamlit entry point: sidebar, data loading, route scoring, tab layout |
-| `ui/` | One module per dashboard tab (`overview`, `twin`, `reserve`, `orchestrator`, `evidence`, `trend`, `method`) plus the shared `RouteContext` |
+| `ui/` | One module per dashboard tab (`overview`, `twin`, `reserve`, `orchestrator`, `evidence`, `trend`, `validation`, `method`) plus the shared `RouteContext` |
 | `live_gdelt.py` | Live GDELT fetching (HTTPS, retries, connectivity check), with cache and legacy-snapshot fallbacks |
-| `risk_model.py` | Risk normalization and composite scoring formula |
+| `risk_model.py` | Scoring formula, coverage anomaly, calibration, bootstrap intervals, driving-event evidence |
+| `validation.py`, `ui/validation.py`, `scripts/plot_validation.py` | Event study, Brent comparison, weight sensitivity |
+| `data/incidents.csv`, `data/brent_daily.csv` | Sourced Hormuz incidents; EIA Brent daily prices |
+| `history_builder.py`, `scripts/build_history.py` | Build per-chokepoint daily history from GDELT 1.0 daily exports |
+| `data/chokepoint_daily.csv` | Bundled daily history (1–20 Aug 2026) |
 | `routes.py` | Chokepoint table (location radius, country codes, headline terms), route variants (incl. Cape diversions), alternative-origin lookup |
-| `route_scoring.py` | Shared per-route scoring used by both the primary route view and the Procurement Orchestrator |
+| `route_scoring.py` | Shared per-route scoring with per-snapshot caching of chokepoint filtering and anomalies |
 | `digital_twin.py` | Geospatial network rendering and transparent what-if scenario calculation |
 | `reserve_optimizer.py` | Linear-program strategic reserve drawdown (scipy/HiGHS) |
+| `transit.py` | Sea-lane graph, transit days per origin × routing, Pareto front |
+| `alerts.py`, `scripts/run_alerts.py`, `alerts.json` | Threshold alerts (Telegram/email) for watched routes |
+| `data/replay/` | Saved crisis day for demo replay mode |
 | `history_store.py` | Persistent per-route risk history (SQLite in `.gdelt_cache/`) |
 | `ml_forecast.py` | Backtest-gated next-snapshot forecast after three route observations |
 | `requirements.txt` | Python dependencies |
@@ -260,6 +387,10 @@ ruff check --select E9,F63,F7,F82 .
 ```
 
 CI runs both on every push and pull request (`.github/workflows/ci.yml`).
+`tests/test_app.py` is an offline Streamlit smoke test: it loads the app on
+the bundled snapshot and in replay mode and checks that every tab renders
+without exceptions. Set `ENERGY_RISK_OFFLINE=1` to start the app with the
+offline toggle on.
 
 ### Deploying to Streamlit Community Cloud
 

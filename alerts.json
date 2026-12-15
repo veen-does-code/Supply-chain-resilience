@@ -1,0 +1,9 @@
+{
+  "routes": [
+    {"start": "Persian Gulf", "end": "South Asia"},
+    {"start": "Persian Gulf", "end": "East Asia"},
+    {"start": "Persian Gulf", "end": "Europe", "variant": "Via Suez Canal (Red Sea)"},
+    {"start": "Persian Gulf", "end": "Europe", "variant": "Via Cape of Good Hope"},
+    {"start": "West Africa", "end": "South Asia"}
+  ]
+}

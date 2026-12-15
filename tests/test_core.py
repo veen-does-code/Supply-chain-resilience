@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -159,7 +160,7 @@ def test_gdelt2_column_positions():
 def test_route_score_is_weakest_link(monkeypatch):
     route_scoring = pytest.importorskip("route_scoring")
 
-    def fake_articles(key, nonce, offline):
+    def fake_articles(*args):
         return pd.DataFrame(columns=["sentiment_score"]), {"source": "live", "message": ""}
 
     monkeypatch.setattr(route_scoring, "_cached_articles", fake_articles)
@@ -325,3 +326,184 @@ def test_history_persists_and_ignores_duplicate_snapshots(tmp_path):
     history = load_history("A → B", path=db)
     assert history["risk_score"].tolist() == [61.0, 63.5]
     assert load_history("missing", path=db).empty
+
+
+
+# --- batch 5: signal, calibration, uncertainty, caching (issues #24 #25 #31 #33) ---
+
+def test_conflict_events_raise_event_score():
+    """Issue #24: same Goldstein/tone, but conflict-coded events must score higher."""
+    from risk_model import conflict_indicator
+
+    assert conflict_indicator(pd.Series([1, 2, 3, 4, None])).tolist()[:4] == [0.0, 0.0, 1.0, 1.0]
+    base = {"GoldsteinScale": [2.0], "AvgTone": [-2.0], "NumMentions": [10]}
+    cooperative, _ = calculate_current_risk(pd.DataFrame({**base, "QuadClass": [1]}), pd.DataFrame(columns=["sentiment_score"]))
+    conflict, _ = calculate_current_risk(pd.DataFrame({**base, "QuadClass": [4]}), pd.DataFrame(columns=["sentiment_score"]))
+    assert conflict["event_score"] > cooperative["event_score"] + 20
+    assert conflict["conflict_share"] == 1.0
+
+
+def test_coverage_anomaly_ignores_shifts_common_to_all_chokepoints():
+    from risk_model import chokepoint_baseline, coverage_anomalies
+
+    baselines = {key: chokepoint_baseline(key) for key in CHOKEPOINTS}
+    assert all(baselines.values())
+    total = 100_000
+    typical = {key: int(total * math.exp(mean)) for key, (mean, _) in baselines.items()}
+    calm = coverage_anomalies(typical, total)
+    assert all(score is not None and score < 5 for score in calm.values())
+    # Everyone doubles (e.g. a quiet global news day): still no anomaly.
+    assert all(score < 5 for score in coverage_anomalies({k: v * 2 for k, v in typical.items()}, total).values())
+    # Only Hormuz spikes: Hormuz alone is anomalous.
+    spiked = coverage_anomalies({**typical, "hormuz": typical["hormuz"] * 6}, total)
+    assert spiked["hormuz"] > 50 and spiked["suez"] < 5
+    assert coverage_anomalies(typical, None)["hormuz"] is None
+
+
+def test_thresholds_come_from_pooled_daily_history():
+    from risk_model import daily_history_scores
+
+    scores = daily_history_scores()
+    assert scores["chokepoint"].nunique() == len(CHOKEPOINTS) and scores["date"].nunique() >= 20
+    medium, high = risk_thresholds()
+    assert medium == pytest.approx(round(float(np.percentile(scores["score"].dropna(), 50)), 1))
+    assert high == pytest.approx(round(float(np.percentile(scores["score"].dropna(), 85)), 1))
+
+
+def test_bootstrap_interval_narrows_with_more_data():
+    rng = np.random.default_rng(1)
+
+    def sample(n):
+        events = pd.DataFrame({
+            "GoldsteinScale": rng.uniform(-10, 10, n), "AvgTone": rng.normal(-3, 3, n),
+            "NumMentions": rng.integers(1, 20, n), "QuadClass": rng.integers(1, 5, n),
+        })
+        articles = pd.DataFrame({"sentiment_score": rng.uniform(-1, 1, n)})
+        return calculate_current_risk(events, articles, bootstrap=200)[0]
+
+    small, large = sample(5), sample(500)
+    assert small["interval"][0] <= small["composite_score"] <= small["interval"][1]
+    width = lambda result: result["interval"][1] - result["interval"][0]  # noqa: E731
+    assert width(large) < width(small) / 3
+    assert small["event_count"] == 5 and large["article_count"] == 500
+
+
+def test_chokepoint_filtering_is_cached_per_snapshot(monkeypatch):
+    route_scoring = pytest.importorskip("route_scoring")
+    calls = []
+    real = route_scoring.events_for_chokepoint
+    monkeypatch.setattr(route_scoring, "events_for_chokepoint", lambda *a: calls.append(a[1].key) or real(*a))
+    monkeypatch.setattr(route_scoring, "_cached_articles", lambda *a: (pd.DataFrame(columns=["sentiment_score"]), {"source": "live", "message": ""}))
+    route_scoring._FILTER_CACHE.clear()
+    route_scoring._ANOMALY_CACHE.clear()
+    events = pd.DataFrame([_event(GLOBALEVENTID=i, Actor1CountryCode="IRN") for i in range(5)])
+    status = {"source": "live", "fetched_at": "t1"}
+    for start, end in [("Persian Gulf", "Europe"), ("Middle East", "Europe"), ("Persian Gulf", "East Asia")]:
+        route_scoring.score_route(route_for(start, end), events, status, 0, False, bootstrap=0)
+    assert len(calls) == len(set(calls)) == len(CHOKEPOINTS)  # each chokepoint filtered exactly once
+
+
+def test_top_driving_events_explain_the_score():
+    from risk_model import top_driving_events
+
+    events = pd.DataFrame({
+        "GoldsteinScale": [-10.0, 7.0, 3.0], "AvgTone": [-8.0, 2.0, 0.0], "NumMentions": [50, 5, 1],
+        "QuadClass": [4, 1, 2], "EventRootCode": ["19", "3", "05"], "Actor1Name": ["IRAN", "OMAN", ""],
+        "Actor2Name": ["SHIP", "", ""], "SOURCEURL": ["a", "b", "c"],
+    })
+    _, scored = calculate_current_risk(events, pd.DataFrame(columns=["sentiment_score"]))
+    drivers = top_driving_events(scored)
+    assert drivers.loc[0, "event_type"] == "Fight" and drivers.loc[0, "actors"] == "IRAN → SHIP"
+    assert drivers["contribution"].sum() == pytest.approx(1.0)
+    assert drivers.loc[1, "event_type"] == "Express intent to cooperate"
+
+
+# --- batch 6: validation (issues #26 #27 #28) ---------------------------------
+
+def test_event_study_runs_on_bundled_history():
+    from validation import event_study
+
+    study = event_study()
+    assert study["days"] == 20 and 0 < study["window_days"] < 20
+    for key in ("score", "event_score", "anomaly_score", "conflict_share"):
+        assert 0 < study[key]["p_value"] <= 1
+    assert 1 <= study["mean_rank"] <= 8
+
+
+def test_permutation_p_value_detects_a_real_shift():
+    from validation import _permutation_p
+
+    values = np.array([10.0] * 10 + [20.0] * 10)
+    mask = np.array([False] * 10 + [True] * 10)
+    assert _permutation_p(values, mask) < 0.01
+    assert _permutation_p(values, ~mask) > 0.9
+
+
+def test_market_comparison_uses_trading_days_only():
+    from validation import market_comparison
+
+    market = market_comparison()
+    assert market["n"] >= 10 and set(market["joined"].index) <= set(map(str, market["joined"].index))
+    assert -1 <= market["abs_return"]["pearson_r"] <= 1
+
+
+def test_weight_sensitivity_covers_every_weight_both_ways():
+    from validation import SENSITIVITY_WEIGHTS, weight_sensitivity
+
+    table = weight_sensitivity()
+    assert len(table) == 2 * len(SENSITIVITY_WEIGHTS)
+    assert table["category_agreement"].between(0, 1).all() and (table["mean_daily_rank_correlation"] > 0.5).all()
+
+
+# --- batch 7: decisions and demo (issues #29 #30 #35 #36 #32) -------------------
+
+def test_transit_times_match_eia_voyage_times():
+    """EIA: Persian Gulf -> ARA takes ~19 days via Suez and nearly 35 via the Cape."""
+    from routes import CAPE, SUEZ
+    from transit import transit_days
+
+    assert transit_days("Persian Gulf", "Europe", SUEZ) == pytest.approx(19, abs=1.5)
+    assert transit_days("Persian Gulf", "Europe", CAPE) == pytest.approx(35, abs=2)
+    assert transit_days("Europe", "Persian Gulf", CAPE) == pytest.approx(transit_days("Persian Gulf", "Europe", CAPE))
+    for (start, end), variants in __import__("routes")._ROUTES.items():
+        for label in variants:
+            assert 2 < transit_days(start, end, label) < 60
+
+
+def test_pareto_front():
+    from transit import pareto_efficient
+
+    flags = pareto_efficient([30.0, 50.0, 40.0, None, 30.0], [30.0, 20.0, 35.0, 10.0, 31.0])
+    assert flags == [True, True, False, None, False]
+
+
+def test_india_reserve_presets_are_sourced():
+    from reserve_optimizer import RESERVE_PRESETS
+
+    assert RESERVE_PRESETS["India SPR, full capacity (9.5 days)"]["days"] == 9.5
+    assert RESERVE_PRESETS["India SPR, current fill (~6 days)"]["days"] == pytest.approx(9.5 * 3.372 / 5.33, abs=0.1)
+    assert all(preset["source"] for preset in RESERVE_PRESETS.values())
+
+
+def test_alerts_fire_only_when_category_rises():
+    from alerts import evaluate
+
+    previous = {"A → B": "LOW", "C → D": "HIGH", "E → F": "MEDIUM"}
+    results = {
+        "A → B": {"category": "HIGH", "score": 52.0, "worst_chokepoint": "Strait of Hormuz", "interval": (48.0, 55.0)},
+        "C → D": {"category": "MEDIUM", "score": 40.0},
+        "E → F": {"category": None, "score": None},
+        "G → H": {"category": "HIGH", "score": 60.0},
+    }
+    messages, state = evaluate(results, previous)
+    assert len(messages) == 1 and "LOW → HIGH" in messages[0] and "48.0–55.0" in messages[0]
+    assert state == {"A → B": "HIGH", "C → D": "MEDIUM", "E → F": "MEDIUM", "G → H": "HIGH"}
+
+
+def test_alert_delivery_dry_run_without_credentials(monkeypatch, capsys):
+    from alerts import deliver
+
+    for name in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "SMTP_HOST", "ALERT_EMAIL_TO"):
+        monkeypatch.delenv(name, raising=False)
+    assert deliver([]) == "none"
+    assert deliver(["hello"]) == "stdout (dry run)" and "hello" in capsys.readouterr().out
