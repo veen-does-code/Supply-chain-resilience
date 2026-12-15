@@ -15,19 +15,63 @@ class Chokepoint:
     name: str
     latitude: float
     longitude: float
-    country_codes: tuple[str, ...]
-    search_terms: tuple[str, ...]
+    country_codes: tuple[str, ...]      # ISO-3 actor codes (fallback when an event has no location)
+    search_terms: tuple[str, ...]       # GDELT DOC API query terms
+    fips_codes: tuple[str, ...] = ()    # GDELT ActionGeo_CountryCode (FIPS 10-4) for country-level events
+    radius_km: float = 250.0            # precise event locations must fall within this radius
+    title_terms: tuple[str, ...] = ()   # a headline must mention one of these to count as relevant
 
 
+# Radii are chosen to cover the waterway and its ports while excluding nearby
+# capitals whose unrelated news would otherwise dominate (e.g. Cairo is ~115 km
+# from the Suez Canal midpoint, so Suez uses 100 km).
 CHOKEPOINTS = {
-    "hormuz": Chokepoint("hormuz", "Strait of Hormuz", 26.57, 56.25, ("IRN", "OMN", "ARE"), ("Iran", "Oman", "United Arab Emirates", "Strait of Hormuz")),
-    "bab_el_mandeb": Chokepoint("bab_el_mandeb", "Bab-el-Mandeb", 12.58, 43.33, ("YEM", "DJI", "ERI"), ("Yemen", "Djibouti", "Eritrea", "Bab-el-Mandeb", "Red Sea")),
-    "suez": Chokepoint("suez", "Suez Canal", 30.44, 32.35, ("EGY",), ("Egypt", "Suez Canal")),
-    "malacca": Chokepoint("malacca", "Strait of Malacca", 2.50, 101.00, ("IDN", "MYS", "SGP"), ("Indonesia", "Malaysia", "Singapore", "Strait of Malacca")),
-    "bosphorus": Chokepoint("bosphorus", "Turkish Straits / Bosphorus", 41.12, 29.07, ("TUR",), ("Turkey", "Turkish Straits", "Bosphorus")),
-    "gibraltar": Chokepoint("gibraltar", "Strait of Gibraltar", 35.98, -5.61, ("ESP", "MAR"), ("Spain", "Morocco", "Strait of Gibraltar")),
-    "panama": Chokepoint("panama", "Panama Canal", 9.08, -79.68, ("PAN",), ("Panama", "Panama Canal")),
-    "cape_good_hope": Chokepoint("cape_good_hope", "Cape of Good Hope", -34.36, 18.47, ("ZAF",), ("South Africa", "Cape of Good Hope")),
+    "hormuz": Chokepoint(
+        "hormuz", "Strait of Hormuz", 26.57, 56.25, ("IRN", "OMN", "ARE"),
+        ("Iran", "Oman", "United Arab Emirates", "Strait of Hormuz"),
+        fips_codes=("IR", "MU", "AE"), radius_km=300,
+        title_terms=("Hormuz", "Iran", "Oman", "UAE", "Emirates", "Persian Gulf", "Gulf of Oman", "Bandar Abbas", "Fujairah"),
+    ),
+    "bab_el_mandeb": Chokepoint(
+        "bab_el_mandeb", "Bab-el-Mandeb", 12.58, 43.33, ("YEM", "DJI", "ERI"),
+        ("Yemen", "Djibouti", "Eritrea", "Bab-el-Mandeb", "Red Sea"),
+        fips_codes=("YM", "DJ", "ER"), radius_km=300,
+        title_terms=("Bab-el-Mandeb", "Bab el-Mandeb", "Red Sea", "Yemen", "Houthi", "Djibouti", "Eritrea", "Aden", "Hodeidah"),
+    ),
+    "suez": Chokepoint(
+        "suez", "Suez Canal", 30.44, 32.35, ("EGY",), ("Egypt", "Suez Canal"),
+        fips_codes=("EG",), radius_km=100,
+        title_terms=("Suez", "Egypt", "Port Said", "Ismailia", "SUMED"),
+    ),
+    "malacca": Chokepoint(
+        "malacca", "Strait of Malacca", 2.50, 101.00, ("IDN", "MYS", "SGP"),
+        ("Indonesia", "Malaysia", "Singapore", "Strait of Malacca"),
+        fips_codes=("ID", "MY", "SN"), radius_km=400,
+        title_terms=("Malacca", "Singapore", "Malaysia", "Indonesia", "Sumatra"),
+    ),
+    "bosphorus": Chokepoint(
+        "bosphorus", "Turkish Straits / Bosphorus", 41.12, 29.07, ("TUR",),
+        ("Turkey", "Turkish Straits", "Bosphorus"),
+        fips_codes=("TU",), radius_km=80,
+        title_terms=("Bosphorus", "Bosporus", "Turkish Straits", "Dardanelles", "Istanbul", "Turkey", "Türkiye"),
+    ),
+    "gibraltar": Chokepoint(
+        "gibraltar", "Strait of Gibraltar", 35.98, -5.61, ("ESP", "MAR"),
+        ("Spain", "Morocco", "Strait of Gibraltar"),
+        fips_codes=("SP", "MO", "GI"), radius_km=100,
+        title_terms=("Gibraltar", "Tangier", "Algeciras", "Ceuta"),
+    ),
+    "panama": Chokepoint(
+        "panama", "Panama Canal", 9.08, -79.68, ("PAN",), ("Panama", "Panama Canal"),
+        fips_codes=("PM",), radius_km=80,
+        title_terms=("Panama",),
+    ),
+    "cape_good_hope": Chokepoint(
+        "cape_good_hope", "Cape of Good Hope", -34.36, 18.47, ("ZAF",),
+        ("South Africa", "Cape of Good Hope"),
+        fips_codes=("SF",), radius_km=150,
+        title_terms=("Cape of Good Hope", "Cape Town", "South Africa", "around Africa", "Cape route"),
+    ),
 }
 
 REGIONS = (
@@ -43,32 +87,67 @@ REGIONS = (
     "West Africa",
 )
 
-# Each value is an ordered tuple of CHOKEPOINTS keys for that corridor.  An
-# EMPTY tuple is a deliberate, documented statement that the corridor is
-# open-ocean in this simplified model — that is NOT the same thing as an
-# "unknown pair", which is represented by the pair being absent from this
-# table entirely. route_for() below preserves that distinction.
-_ROUTE_RULES: dict[tuple[str, str], tuple[str, ...]] = {
-    ("Persian Gulf", "East Asia"): ("hormuz", "malacca"),
-    ("Persian Gulf", "Southeast Asia"): ("hormuz", "malacca"),
-    ("Persian Gulf", "South Asia"): ("hormuz",),
-    ("Persian Gulf", "Europe"): ("hormuz", "bab_el_mandeb", "suez"),
-    ("Persian Gulf", "Mediterranean"): ("hormuz", "bab_el_mandeb", "suez"),
-    ("Persian Gulf", "North America East Coast"): ("hormuz", "bab_el_mandeb", "suez", "gibraltar"),
-    ("Middle East", "East Asia"): ("hormuz", "malacca"),
-    ("Middle East", "Southeast Asia"): ("hormuz", "malacca"),
-    ("Middle East", "Europe"): ("hormuz", "bab_el_mandeb", "suez"),
-    ("Europe", "East Asia"): ("suez", "bab_el_mandeb", "malacca"),
-    ("Europe", "Southeast Asia"): ("suez", "bab_el_mandeb", "malacca"),
-    ("Europe", "North America East Coast"): ("gibraltar",),
-    ("Europe", "North America West Coast"): ("gibraltar", "panama"),
-    ("East Asia", "North America West Coast"): (),
-    ("East Asia", "North America East Coast"): ("panama",),
-    ("Southeast Asia", "Europe"): ("malacca", "bab_el_mandeb", "suez"),
+DEFAULT_VARIANT = "Standard route"
+SUEZ = "Via Suez Canal (Red Sea)"
+CAPE = "Via Cape of Good Hope"
+PANAMA = "Via Panama Canal"
+
+# Sourced transit-time context shown next to a routing variant.
+VARIANT_TRANSIT_NOTES = {
+    CAPE: "~10–16 days longer than via Suez (EIA, S&P Global, Lloyd's List)",
+}
+
+# Each pair maps routing-variant labels to an ordered tuple of CHOKEPOINTS
+# keys; the first variant is the default. An EMPTY tuple is a deliberate,
+# documented open-ocean corridor, which is NOT the same as an "unknown pair"
+# (a pair absent from this table). Cape of Good Hope variants (issue #12)
+# model the diversion shippers used during the Red Sea crisis.
+_ROUTES: dict[tuple[str, str], dict[str, tuple[str, ...]]] = {
+    ("Persian Gulf", "East Asia"): {DEFAULT_VARIANT: ("hormuz", "malacca")},
+    ("Persian Gulf", "Southeast Asia"): {DEFAULT_VARIANT: ("hormuz", "malacca")},
+    ("Persian Gulf", "South Asia"): {DEFAULT_VARIANT: ("hormuz",)},
+    ("Persian Gulf", "Europe"): {SUEZ: ("hormuz", "bab_el_mandeb", "suez"), CAPE: ("hormuz", "cape_good_hope")},
+    ("Persian Gulf", "Mediterranean"): {SUEZ: ("hormuz", "bab_el_mandeb", "suez"), CAPE: ("hormuz", "cape_good_hope", "gibraltar")},
+    ("Persian Gulf", "North America East Coast"): {
+        SUEZ: ("hormuz", "bab_el_mandeb", "suez", "gibraltar"), CAPE: ("hormuz", "cape_good_hope"),
+    },
+    ("Middle East", "East Asia"): {DEFAULT_VARIANT: ("hormuz", "malacca")},
+    ("Middle East", "Southeast Asia"): {DEFAULT_VARIANT: ("hormuz", "malacca")},
+    ("Middle East", "Europe"): {SUEZ: ("hormuz", "bab_el_mandeb", "suez"), CAPE: ("hormuz", "cape_good_hope")},
+    ("Europe", "East Asia"): {SUEZ: ("suez", "bab_el_mandeb", "malacca"), CAPE: ("cape_good_hope", "malacca")},
+    ("Europe", "Southeast Asia"): {SUEZ: ("suez", "bab_el_mandeb", "malacca"), CAPE: ("cape_good_hope", "malacca")},
+    ("Europe", "North America East Coast"): {DEFAULT_VARIANT: ("gibraltar",)},
+    ("Europe", "North America West Coast"): {DEFAULT_VARIANT: ("gibraltar", "panama")},
+    ("East Asia", "North America West Coast"): {DEFAULT_VARIANT: ()},
+    ("East Asia", "North America East Coast"): {
+        PANAMA: ("panama",), SUEZ: ("malacca", "bab_el_mandeb", "suez", "gibraltar"), CAPE: ("malacca", "cape_good_hope"),
+    },
+    ("Southeast Asia", "Europe"): {SUEZ: ("malacca", "bab_el_mandeb", "suez"), CAPE: ("malacca", "cape_good_hope")},
+    # West Africa (e.g. Nigerian crude) now has modeled corridors.
+    ("West Africa", "Europe"): {DEFAULT_VARIANT: ()},
+    ("West Africa", "Mediterranean"): {DEFAULT_VARIANT: ("gibraltar",)},
+    ("West Africa", "North America East Coast"): {DEFAULT_VARIANT: ()},
+    ("West Africa", "South Asia"): {DEFAULT_VARIANT: ("cape_good_hope",)},
+    ("West Africa", "East Asia"): {DEFAULT_VARIANT: ("cape_good_hope", "malacca")},
+    ("West Africa", "Southeast Asia"): {DEFAULT_VARIANT: ("cape_good_hope", "malacca")},
 }
 
 
-def route_for(start: str, end: str) -> list[Chokepoint] | None:
+def route_variants(start: str, end: str) -> dict[str, list[Chokepoint]] | None:
+    """Return every modeled routing variant for a pair (default first), or None if unsupported.
+
+    A reversed pair uses the same variants with the chokepoint order reversed.
+    """
+    if start == end:
+        return None
+    if (start, end) in _ROUTES:
+        return {label: [CHOKEPOINTS[key] for key in keys] for label, keys in _ROUTES[(start, end)].items()}
+    if (end, start) in _ROUTES:
+        return {label: [CHOKEPOINTS[key] for key in reversed(keys)] for label, keys in _ROUTES[(end, start)].items()}
+    return None
+
+
+def route_for(start: str, end: str, variant: str | None = None) -> list[Chokepoint] | None:
     """Return ordered chokepoints for a supported illustrative route.
 
     Returns ``None`` when the origin-destination pair has no rule at all —
@@ -78,16 +157,15 @@ def route_for(start: str, end: str) -> list[Chokepoint] | None:
     corridor legitimately has no major chokepoint (a documented open-ocean
     route, e.g. trans-Pacific). The caller must not treat this the same as
     "unsupported" — it is a correct answer, not a missing one.
+
+    ``variant`` selects a routing variant; by default the first one is used.
     """
-    if start == end:
+    variants = route_variants(start, end)
+    if variants is None:
         return None
-    pair = (start, end)
-    if pair in _ROUTE_RULES:
-        return [CHOKEPOINTS[key] for key in _ROUTE_RULES[pair]]
-    reversed_pair = (end, start)
-    if reversed_pair in _ROUTE_RULES:
-        return [CHOKEPOINTS[key] for key in reversed(_ROUTE_RULES[reversed_pair])]
-    return None
+    if variant is None:
+        return next(iter(variants.values()))
+    return variants.get(variant)
 
 
 def alternative_origins(end: str, exclude: str) -> list[str]:

@@ -21,7 +21,11 @@ Thumbs.db
 .vscode/
 .idea/
 
+# Raw GDELT downloads (never commit these; see issue #16)
+*.zip
+*.export.CSV
+
 # Packaging artifacts
 *.egg-info/
 dist/
-build/
+build/
