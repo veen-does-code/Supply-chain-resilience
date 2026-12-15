@@ -14,7 +14,7 @@ None and the caller falls through to the next option -- a schema mismatch in
 an old file degrades gracefully instead of crashing the dashboard with a raw
 KeyError later in the UI.
 
-Schema note: per data_loader.py's validated column list, iran_events.csv was
+Schema note: iran_events.csv was
 pre-filtered to Iran/Hormuz events at creation time and does NOT carry
 per-row actor/country columns. It is therefore used wholesale for the Hormuz
 chokepoint only (see the "scope" field on its status, and
@@ -51,9 +51,14 @@ CACHE_DIRECTORY = Path(__file__).with_name(".gdelt_cache")
 EVENT_COLUMNS = [
     "GLOBALEVENTID", "SQLDATE", "Actor1Name", "Actor1CountryCode", "Actor2Name", "Actor2CountryCode",
     "EventCode", "EventBaseCode", "EventRootCode", "QuadClass", "GoldsteinScale", "NumMentions",
-    "NumSources", "NumArticles", "AvgTone", "SOURCEURL",
+    "NumSources", "NumArticles", "AvgTone",
+    "ActionGeo_CountryCode", "ActionGeo_Lat", "ActionGeo_Long", "SOURCEURL",
 ]
-EVENT_USECOLS = [0, 1, 6, 7, 16, 17, 26, 27, 28, 29, 30, 31, 32, 33, 34, 57]
+# Zero-based positions in the GDELT 2.0 Event export (61 columns). Note that
+# GDELT 1.0 daily files have only 58 columns with SOURCEURL at 57; in 2.0,
+# 57 is ActionGeo_Long and SOURCEURL is 60.
+EVENT_USECOLS = [0, 1, 6, 7, 16, 17, 26, 27, 28, 29, 30, 31, 32, 33, 34, 53, 56, 57, 60]
+_SENTIMENT_ANALYZER = SentimentIntensityAnalyzer()
 ARTICLE_COLUMNS = ["title", "url", "seendate", "domain", "language", "sourcecountry", "sentiment", "sentiment_score"]
 
 # Columns a fallback file MUST have (directly or via an alias below) or the
@@ -200,8 +205,12 @@ def check_connectivity(session: requests.Session | None = None) -> bool:
 
 
 def _latest_event_export_url(session: requests.Session) -> str:
-    response = _request(session, LAST_UPDATE_URL)
-    response.raise_for_status()
+    try:
+        response = _request(session, LAST_UPDATE_URL)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        LOGGER.exception("GDELT lastupdate.txt could not be fetched")
+        raise LiveDataError("Live GDELT is not reachable on this network.") from exc
     urls = [line.split()[-1] for line in response.text.splitlines() if line.strip()]
     event_urls = [url.replace("http://", "https://", 1) for url in urls if url.lower().endswith(".export.csv.zip")]
     if not event_urls:
@@ -211,8 +220,7 @@ def _latest_event_export_url(session: requests.Session) -> str:
 
 def _fetch_live_events() -> tuple[pd.DataFrame, str]:
     session = _session()
-    if not check_connectivity(session):
-        raise LiveDataError("Live GDELT is not reachable on this network.")
+    # One lastupdate.txt request doubles as the connectivity check.
     export_url = _latest_event_export_url(session)
     response = _request(session, export_url)
     response.raise_for_status()
@@ -366,7 +374,7 @@ def _fetch_live_articles(chokepoint: Chokepoint) -> tuple[pd.DataFrame, str]:
         articles = _fetch_articles_for_timespan(session, chokepoint, timespan)
         if articles.empty or "title" not in articles:
             continue
-        scores = articles["title"].fillna("").map(lambda title: SentimentIntensityAnalyzer().polarity_scores(title)["compound"])
+        scores = articles["title"].fillna("").map(lambda title: _SENTIMENT_ANALYZER.polarity_scores(title)["compound"])
         articles["sentiment_score"] = scores
         normalised = _normalise_article_frame(articles)
         if normalised is None:
