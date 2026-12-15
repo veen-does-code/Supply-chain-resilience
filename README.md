@@ -155,12 +155,9 @@ hackathon model and are clearly excluded from its recommendations.
 
 ### Fix record: legacy Iran snapshot scoping
 
-`data_loader.py` (present in this repo but not wired into `app.py`) confirms
-`iran_events.csv`'s real required columns are `EventCode, EventRootCode,
-GoldsteinScale, AvgTone, NumMentions` — it does **not** carry per-row
-`Actor1CountryCode`/`Actor2CountryCode`/`Actor1Name`/`Actor2Name` columns,
-because the file was already pre-filtered to Iran/Hormuz events when it was
-created. An earlier version of `live_gdelt.py` required those actor/country
+The bundled `iran_events.csv` was pre-filtered to Iran/Hormuz events when it
+was created. (Note: it does in fact carry `Actor1CountryCode` and related
+columns; simplifying this special case is tracked in issue #2.) An earlier version of `live_gdelt.py` required those actor/country
 columns before accepting any fallback snapshot, which meant the bundled
 Iran snapshot silently failed as a fallback even though it's valid data.
 This is fixed: the legacy snapshot is now flagged with `scope:
@@ -192,8 +189,8 @@ are logged internally and surfaced as short, calm status messages.
 - **Trend tab only accumulates within one browser session.** Refreshing live
   data adds an observation to the trend graph, but there is no multi-day
   historical trend for the generalized route view (the earlier Iran-only
-  version had a 66-day historical trend from `historical_events.py`; that
-  data source hasn't been re-integrated into the route-based architecture).
+  version had a 66-day historical trend built from `historical_events.csv`;
+  that data source hasn't been re-integrated into the route-based architecture).
   If you want a real historical trend, the fastest path is pulling several
   days of Goldstein/AvgTone directly from GDELT's BigQuery public dataset,
   rather than re-scraping daily articles.
